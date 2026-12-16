@@ -250,6 +250,76 @@ def injuries(players, today, old):
     return out, dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
+# Fantrax league data from its public league pages (2026-12-15). Fantrax's external API (fxea, which the site used to
+# call from the browser) now answers every request with "This API requires an API key", so the site fell back to the
+# preseason rosters. The league's public pages still load without signing in; their data comes from the same POST
+# endpoint the Fantrax web app uses (fxpa/req). This only reads (roster, standings and draft-pick views), never sends
+# any change, and is written into live.json in the shapes the site already reads from fxea.
+FX_LEAGUE = os.environ.get("FX_LEAGUE", "fbmei87xmo5yu9ni")
+FX_STATUS = {"1": "ACTIVE", "2": "RESERVE", "3": "INJURED_RESERVE"}
+
+
+def fxpa(method, data):
+    body = json.dumps({"msgs": [{"method": method, "data": dict(leagueId=FX_LEAGUE, **data)}]}).encode()
+    for a in range(4):
+        try:
+            req = urllib.request.Request(f"https://www.fantrax.com/fxpa/req?leagueId={FX_LEAGUE}", data=body,
+                                         headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (zamboniboyz-refresh, read-only)"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            res = (d.get("responses") or [{}])[0]
+            if res.get("pageError") or "data" not in res:
+                raise RuntimeError(f"{method}: {res.get('pageError') or 'no data'}")
+            return res["data"]
+        except Exception as e:
+            last = e
+            time.sleep(4 * (a + 1))
+    raise RuntimeError(f"fxpa {method}: {last}")
+
+
+def fantrax_league():
+    """{at, rosters: {team id: {teamName, rosterItems: [{id, position, status}]}}, picks: {futureDraftPicks: [...]},
+    standings: [{teamId, totalPointsFor}], players: {id: {name, team, position}}}"""
+    first = fxpa("getTeamRosterInfo", {})
+    teams = first.get("fantasyTeams") or []
+    if len(teams) < 2:
+        raise RuntimeError("no teams in the league view")
+    rosters, picks, players = {}, [], {}
+    for t in teams:
+        d = fxpa("getTeamRosterInfo", {"teamId": t["id"]})
+        items = []
+        for tb in d.get("tables") or []:
+            for row in tb.get("rows") or []:
+                sc = row.get("scorer") or {}
+                pid = sc.get("scorerId")
+                if not pid:
+                    continue
+                items.append({"id": pid, "position": sc.get("posShortNames") or "", "status": FX_STATUS.get(str(row.get("statusId")), "RESERVE")})
+                players[pid] = {"name": sc.get("name") or pid, "team": sc.get("teamShortName") or "", "position": (sc.get("posShortNames") or "").split(",")[0]}
+        rosters[t["id"]] = {"teamName": t.get("name") or "", "rosterItems": items}
+        for yr in (d.get("draftPicksData") or {}).get("draftPicksPerYear") or []:
+            for k in yr.get("draftPickList") or []:
+                picks.append({"currentOwnerTeamId": t["id"], "round": k["round"], "year": yr["year"], "originalOwnerTeamId": k["origOwnerTeamId"]})
+        time.sleep(0.5)
+    n = sum(len(r["rosterItems"]) for r in rosters.values())
+    if n < 12 * len(rosters):   # a partial read must not replace good rosters
+        raise RuntimeError(f"only {n} rostered players across {len(rosters)} teams")
+    standings = []
+    try:
+        st = fxpa("getStandings", {})
+        tb = (st.get("tableList") or [])[0]
+        keys = [c.get("key") for c in (tb.get("header") or {}).get("cells") or []]
+        ip = keys.index("pointsFor")
+        for row in tb.get("rows") or []:
+            tid = next((c.get("teamId") for c in row.get("fixedCells") or [] if c.get("teamId")), None)
+            if tid:
+                standings.append({"teamId": tid, "totalPointsFor": float(str(row["cells"][ip].get("content") or "0").replace(",", ""))})
+    except Exception as e:  # standings are a nice-to-have
+        print("standings skipped:", e)
+    return {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "rosters": rosters,
+            "picks": {"futureDraftPicks": picks}, "standings": standings, "players": players}
+
+
 def main():
     raw = open(BOARD, encoding="utf-8").read()
     B = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
@@ -263,6 +333,14 @@ def main():
         old = {}
     out["inj"], out["injAt"] = injuries(players, today, old)
     print(f"injuries: {len(out['inj'])} board players listed")
+    try:
+        out["fx"] = fantrax_league()
+        print(f"fantrax: {sum(len(r['rosterItems']) for r in out['fx']['rosters'].values())} rostered players, "
+              f"{len(out['fx']['picks']['futureDraftPicks'])} picks, {len(out['fx']['standings'])} teams in standings")
+    except Exception as e:  # keep the last good copy
+        print("fantrax skipped:", e)
+        if old.get("fx"):
+            out["fx"] = old["fx"]
     start = dt.date.fromisoformat(meta["sched"]["days"][0][0])
     if today <= start:
         out["note"] = "Season hasn't started; nothing to update yet."
