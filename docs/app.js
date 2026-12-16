@@ -49,7 +49,7 @@ const S = {
   pos: "ALL", q: "", faOnly: LS.get("zb-fa", false), sort: "ros", show: 60, open: null,
   tmode: ["both", "me", "yes", "weak"].includes(LS.get("zb-tmode", "both")) ? LS.get("zb-tmode", "both") : "both", tteam: "ALL",
   hor: ["now", "both", "next", "later"].includes(LS.get("zb-hor2", "later")) ? LS.get("zb-hor2", "later") : "later",
-  addMode: LS.get("zb-addmode", "ros"), addPos: "ALL", addOpen: null, addShow: 25, fkWho: LS.get("zb-fkwho", "ALL"), fkSeen: null,
+  addMode: LS.get("zb-addmode", "ros"), addPos: "ALL", addOpen: null, addShow: 25, fkSeen: null, kHide: LS.get("zb-khide", {}),
   stars: LS.get("zb-stars", {}),
   gsOv: { ...GS_CALLS, ...LS.get("zb-gs", {}) },  // goalie id -> season starts (null = back to the model's number)
   leagueOpen: {},
@@ -232,6 +232,39 @@ function fkFit(p, team) {
   return worst ? { worst, vHit, gain: vHit - worst.v, up: c * Math.max(0, vHit - worst.v) } : { worst: null, vHit, gain: vHit, up: c * vHit };
 }
 function fkPill(p) { const c = fkChance(p); return c != null && c >= FKM.flag ? `<span class="pill gold" title="Chance he's keeper-level next season (top 80 skaters in this league's scoring). In testing, players flagged this early made it about a third of the time.">Future keeper ${Math.round(100 * c)}%</span>` : ""; }
+// What adding a free agent does to a team's 7 keepers right now (2026-11-28): next season's keeper total with him
+// minus without him (g2: the season after), and the keeper he'd push out. Bort: "I want to know who to pick up that
+// I could keep now and people that could potentially be great in the future to keep" (not trade targets).
+function keepBase(team, yr) { return memo("knb|" + team + "|" + (yr || 1) + "|" + ROV + "|" + JSON.stringify(S.gsOv), () => keeperSet(rosterOf(team), yr)); }
+function keepFloor(team) {
+  return memo("knf|" + team + "|" + ROV + "|" + JSON.stringify(S.gsOv), () => {
+    let lo = Infinity;
+    for (const [id, s] of keepBase(team).keep.entries()) { const q = player(id); lo = Math.min(lo, s === "X" ? Math.max(...elig(q).map((x) => nextAt(q, x, 1))) : nextAt(q, s, 1)); }
+    return lo;
+  });
+}
+function keepNow(p, team) {
+  return memo("kn|" + team + "|" + p.id + "|" + ROV + "|" + JSON.stringify(S.gsOv), () => {
+    const R = rosterOf(team);
+    if (R.includes(p) || p.unknown || nextVal(p) < keepFloor(team) - 0.5) return { g1: 0, g2: 0, slot: null, out: null };
+    const b1 = keepBase(team), b2 = keepBase(team, 2), k1 = keeperSet(R.concat([p])), k2 = keeperSet(R.concat([p]), 2);
+    const outId = k1.keep.has(p.id) ? [...b1.keep.keys()].find((id) => !k1.keep.has(id)) : null;
+    return { g1: k1.v - b1.v, g2: k2.v - b2.v, slot: k1.keep.get(p.id) || null, out: outId ? player(outId) : null };
+  });
+}
+// free agents who'd be one of this team's keepers if picked up today, best first
+// players you've said you don't want (kept in this browser); Knies by default (Bort dropped him and doesn't want him back)
+const KN_HIDE = { "05tur": 1 };
+// players Bort said he's keeping no matter what the numbers say: never suggested as a drop (Jack Quinn)
+const NO_DROP = { "05g42": 1 };
+function kHidden(p) { return !!(S.kHide[p.id] ?? KN_HIDE[p.id]); }
+function keepNowList(team) {
+  return memo("knl|" + team + "|" + ROV + "|" + (LIVE ? LIVE.generated : "") + "|" + JSON.stringify(S.gsOv), () =>
+    freeAgents().filter((p) => !p.unknown && p.slot !== "G" && !kHidden(p) && nextVal(p) >= keepFloor(team) - 0.5).map((p) => ({ p, k: keepNow(p, team) })).filter((x) => x.k.g1 >= 0.5).sort((a, b) => b.k.g1 - a.k.g1));
+}
+function keepNowText(p, k) {
+  return `<b>He'd be one of your 7 keepers right now.</b> Next season he projects about ${fmt(nextVal(p))} points above waiver level${k.out ? `, so he'd replace ${esc(k.out.n)} and add about ${fmt(k.g1)} to your keepers` : `, adding about ${fmt(k.g1)} to your keepers`}${k.g2 >= 1 ? ` (${fmt(k.g2)} the season after)` : k.g2 <= -1 ? `, though by the season after ${esc(k.out ? k.out.n : "your current keeper")} should pass him again` : ""}.`;
+}
 function futureKeepers() {
   return memo("fklist|" + ROV + "|" + (LIVE ? LIVE.generated : ""), () => B.players.map((p) => ({ p, c: fkChance(p) })).filter((x) => x.c != null && x.c >= 0.1).sort((a, b) => b.c - a.c));
 }
@@ -867,15 +900,19 @@ function pickups(team, mode) {
     // drop candidates are always the players who add the least over the rest of the season,
     // so a one-week stream never costs you a regular (players on IR can't be the drop)
     const contrib = roster.map((p) => ({ p, c: baseRos - rangeValue(roster.filter((x) => x !== p), rosDays) })).sort((a, b) => a.c - b.c);
-    const drops = contrib.filter((x) => !onIR(x.p.id)).slice(0, 4);
+    // never suggest dropping one of your 7 keepers unless only this season counts (2026-11-28: it kept offering
+    // Martone, a keeper, as the drop)
+    const kept = horW() / Math.max(0.1, horN()) >= 0.5 ? new Map(keepBase(team).keep) : new Map();
+    for (const id of Object.keys(NO_DROP)) if (team === S.team) kept.set(id, "you");  // players you said you're keeping
+    const drops = contrib.filter((x) => !onIR(x.p.id) && !kept.has(x.p.id)).slice(0, 4);
     const base = mode === "ros" ? baseRos : rangeValue(roster, days);
     const os = openSpot(roster);
     const bases = gainBases(roster, days, os, base), rosBases = mode === "ros" ? bases : gainBases(roster, rosDays, os, baseRos);
-    const fa = freeAgents().map((p) => ({ p, e: bestRate(p) * gamesW(p, days) })).filter((x) => x.e > 0);
+    const fa = freeAgents().filter((p) => !kHidden(p)).map((p) => ({ p, e: bestRate(p) * gamesW(p, days) })).filter((x) => x.e > 0);
     const pool = [];
     for (const s of ["C", "W", "D", "G"]) pool.push(...fa.filter((x) => elig(x.p)[0] === s).sort((a, b) => b.e - a.e).slice(0, s === "G" ? 20 : 40));
     // future keepers ride along even when they don't help this season yet (2026-11-25)
-    for (const x of fa) if (!pool.includes(x) && (fkChance(x.p) || 0) >= 0.15) pool.push(x);
+    for (const x of fa) if (!pool.includes(x) && ((fkChance(x.p) || 0) >= 0.15 || (x.p.slot !== "G" && keepNow(x.p, team).g1 >= 0.5))) pool.push(x);
     // how much next season counts against this one ("What counts for you"): 4x when building for later
     const kw = mode === "ros" ? horW() / Math.max(0.1, horN()) : 0;
     const out = [];
@@ -887,8 +924,10 @@ function pickups(team, mode) {
       item.up = mode === "ros" && bp ? 0.25 * bp * META.breakout.uplift * Math.min(1, item.games / 82) : 0;
       // keeper upside: his chance of being keeper-level next season times what that adds over the weakest keeper
       // he'd replace, in next-season points, weighted by how much next season counts for you
-      const fk = kw ? fkFit(p, team) : null;
-      item.kup = fk ? fk.up * kw : 0;
+      // keeper value: a sure gain if he'd make your keepers today, or his chance of getting there times what that adds
+      const kn = kw && p.slot !== "G" ? keepNow(p, team) : null, fk = kw ? fkFit(p, team) : null;
+      item.kn = kn && kn.g1 >= 0.5 ? kn : null;
+      item.kup = kw ? Math.max(item.kn ? item.kn.g1 : 0, fk ? fk.up : 0) * kw : 0;
       item.up += item.kup;
       out.push(item);
     }
@@ -896,7 +935,7 @@ function pickups(team, mode) {
     if (mode === "week") {  // what the swap does to the rest of your season
       for (const x of out.slice(0, 40)) x.rosDelta = os ? addGain(roster, x.p, rosDays, drops, os, rosBases).g : rangeValue(roster.filter((y) => y !== x.drop).concat([x.p]), rosDays) - baseRos;
     }
-    return { list: out, base, contrib: contrib.filter((x) => !onIR(x.p.id)), days, os, rosDays, baseRos, rosBases, drops };
+    return { list: out, base, contrib: contrib.filter((x) => !onIR(x.p.id) && !kept.has(x.p.id)), days, os, rosDays, baseRos, rosBases, drops };
   });
 }
 
@@ -1311,10 +1350,10 @@ function renderStrip() {
   let cls = "live", txt;
   if (L.err && !L.at) { cls += " err"; txt = "Can't reach Fantrax"; }
   else if (L.err) { cls += " err"; txt = `Fantrax slow · ${agoText(L.at)}`; }
-  else if (L.at) { cls += " ok"; txt = `Rosters live · ${agoText(L.at)}${LIVE && LIVE.generated ? ` · ${LIVE.started ? "stats and injuries" : "injuries"} ${agoText(Date.parse(LIVE.injAt || LIVE.generated))}` : ""}`; }
+  else if (L.at) { cls += " ok"; txt = `${L.src === "refresh" ? "Rosters from Fantrax" : "Rosters live"} · ${agoText(L.at)}${LIVE && LIVE.generated ? ` · ${LIVE.started ? "stats and injuries" : "injuries"} ${agoText(Date.parse(LIVE.injAt || LIVE.generated))}` : ""}`; }
   else { cls += " busy"; txt = "Connecting…"; }
   el.innerHTML = `<div class="main">${main}</div><div class="mine"><button class="${cls}" id="liveBtn" title="Check Fantrax now">${txt}</button></div>`;
-  $("#liveBtn").onclick = () => sync(true);
+  $("#liveBtn").onclick = () => { loadLive(); sync(true); };
 }
 
 /* ---------------- my team ---------------- */
@@ -1375,22 +1414,23 @@ function renderTeam() {
   if (addPick && addPick.free) {
     const back = os && os.until ? ` until he's back around ${esc(dLabel(os.until, { month: "short", day: "numeric" }))}` : "";
     const then = addPick.drop && addPick.drop !== addPick.p ? ` When he's back, drop ${esc(addPick.drop.n)}.` : addPick.drop === addPick.p ? ` When he's back, drop ${esc(addPick.p.n)} again.` : "";
-    todo.push(`<li><b>Pick up ${esc(addPick.p.n)}</b> (${esc(addPick.p.t)}). ${os && os.who ? `${esc(os.who.n)} is on IR, so you` : "You"} have an open roster spot and don't need to drop anyone${back}.${then} About ${sgn(addPick.gain)} points for the rest of the season. <button class="linkbtn" data-tab="adds">All pickups</button></li>`);
+    todo.push(`<li><b>Pick up ${esc(addPick.p.n)}</b> (${esc(addPick.p.t)}). ${os && os.who ? `${esc(os.who.n)} is on IR, so you` : "You"} have an open roster spot and don't need to drop anyone${back}.${then} About ${sgn(addPick.gain)} points for the rest of the season.${addPick.kn ? ` He'd also be one of your 7 keepers right now.` : ""} <button class="linkbtn" data-tab="adds">All pickups</button></li>`);
   } else if (addPick) {
-    todo.push(`<li><b>Pick up ${esc(addPick.p.n)}</b> (${esc(addPick.p.t)}) and drop ${esc(addPick.drop.n)}: about ${sgn(addPick.gain)} points for the rest of the season.${addPick.alt ? ` Dropping ${esc(addPick.alt.drop.n)} instead: ${sgn(addPick.alt.g)}.` : ""}${(addPick.kup || 0) >= 3 ? ` He's also a future keeper: a ${Math.round(100 * fkChance(addPick.p))}% chance he's keeper-level next season.` : ""} <button class="linkbtn" data-tab="adds">All pickups</button></li>`);
+    todo.push(`<li><b>Pick up ${esc(addPick.p.n)}</b> (${esc(addPick.p.t)}) and drop ${esc(addPick.drop.n)}: about ${sgn(addPick.gain)} points for the rest of the season.${addPick.alt ? ` Dropping ${esc(addPick.alt.drop.n)} instead: ${sgn(addPick.alt.g)}.` : ""}${addPick.kn ? ` He'd also be one of your 7 keepers right now (about ${fmt(addPick.kn.g1)} more next season than ${addPick.kn.out ? esc(addPick.kn.out.n) : "your current group"}).` : (addPick.kup || 0) >= 3 && fkChance(addPick.p) != null ? ` He's also a future keeper: a ${Math.round(100 * fkChance(addPick.p))}% chance he's keeper-level next season.` : ""} <button class="linkbtn" data-tab="adds">All pickups</button></li>`);
   }
   const stash = breakouts(S.team)[0];
   if (stash && stash.b >= 0.22) todo.push(`<li><b>Keep an eye on ${esc(stash.p.n)}</b> (${esc(stash.p.t)}): the best ${isVet(stash.p) ? "big-year" : "breakout"} bet on waivers, a ${Math.round(100 * stash.b)}% chance he beats his projection by 30% or more and ends up worth a roster spot (${Math.round(100 * stash.p.bo[1])}% is typical for a player projected like him). Worth a bench spot if you have a weak one. <button class="linkbtn" data-bo="1">Breakout list</button></li>`);
-  // future keepers (2026-11-25): the best free agent to stash who could be a keeper next season and beat one of yours,
-  // and the best trade target on another team; "New" for 3 days after a player is first flagged in this browser
+  // keepers from waivers (2026-11-28): a free agent who'd make your 7 keepers today, and the best one to stash who
+  // could get there by next season and beat one of yours. No trade targets: Bort wants pickups, not trades.
+  // "New" for 3 days after a player is first flagged in this browser.
   {
     const fks = futureKeepers(); S.fkSeen = fkSeen(fks);
-    const own = owners(), fit = (x) => ({ ...x, f: fkFit(x.p, S.team) });
+    const own = owners();
+    const kn = keepNowList(S.team).filter((x) => x.k.g1 >= 3 && !(addPick && addPick.p === x.p))[0];
+    if (kn) todo.push(`<li><b>Pick up ${esc(kn.p.n)} to keep</b> (${esc(kn.p.t)}${kn.p.age ? `, ${kn.p.age}` : ""}): he'd be one of your 7 keepers right now, about ${fmt(kn.k.g1)} more next season than ${kn.k.out ? esc(kn.k.out.n) : "your current group"}. <button class="linkbtn" data-fk="1">Keepers on waivers</button></li>`);
     const why1 = (p) => { const w = fkWhy(p).slice(0, 2); return w.length ? ` (${esc(w.join(", "))})` : ""; };
-    const fa = fks.filter((x) => !own[x.p.id] && x.c >= FKM.flag && !(addPick && addPick.p === x.p)).map(fit).filter((x) => x.f && x.f.gain > 5).sort((a, b) => b.f.up - a.f.up)[0];
-    if (fa) todo.push(`<li><b>${fkNew(S.fkSeen[fa.p.id]) ? "New: " : ""}Stash ${esc(fa.p.n)}</b> (${esc(fa.p.t)}${fa.p.age ? `, ${fa.p.age}` : ""}), a free agent with a <b>${Math.round(100 * fa.c)}%</b> chance of being keeper-level next season${why1(fa.p)}.${fa.f.worst ? ` If he gets there he'd beat ${esc(fa.f.worst.q.n)} as your ${FKW[fa.f.worst.s]} keeper.` : ""} <button class="linkbtn" data-fk="1">Future keepers</button></li>`);
-    const tg = fks.filter((x) => own[x.p.id] && own[x.p.id] !== S.team && x.c >= 0.35).map(fit).filter((x) => x.f && x.f.gain > 15).sort((a, b) => b.f.up - a.f.up)[0];
-    if (tg) todo.push(`<li><b>${fkNew(S.fkSeen[tg.p.id]) ? "New: " : ""}Trade target: ${esc(tg.p.n)}</b> (${esc(tname(own[tg.p.id]))}, ${tg.p.age}): <b>${Math.round(100 * tg.c)}%</b> chance he's keeper-level next season${why1(tg.p)}, before his manager notices. <button class="linkbtn" data-fk="1">Future keepers</button></li>`);
+    const fa = fks.filter((x) => !own[x.p.id] && !kHidden(x.p) && x.c >= FKM.flag && !(addPick && addPick.p === x.p) && !(kn && kn.p === x.p)).map((x) => ({ ...x, f: fkFit(x.p, S.team) })).filter((x) => x.f && x.f.gain > 5).sort((a, b) => b.f.up - a.f.up)[0];
+    if (fa) todo.push(`<li><b>${fkNew(S.fkSeen[fa.p.id]) ? "New: " : ""}Stash ${esc(fa.p.n)}</b> (${esc(fa.p.t)}${fa.p.age ? `, ${fa.p.age}` : ""}), a free agent with a <b>${Math.round(100 * fa.c)}%</b> chance of being keeper-level next season${why1(fa.p)}.${fa.f.worst ? ` If he gets there he'd beat ${esc(fa.f.worst.q.n)} as your ${FKW[fa.f.worst.s]} keeper.` : ""} <button class="linkbtn" data-fk="1">Keepers on waivers</button></li>`);
   }
   const chip = roster.filter(analystsBacked).sort((a, b) => mval(b) - mval(a))[0];
   if (chip) todo.push(`<li><b>Shop ${esc(chip.n)} in trades.</b> The experts rank him ${ordinal(chip.mr)} among ${POSPL[chip.slot]}, but our numbers have him ${ordinal(chip.orank)} for this league's scoring, so other managers will likely value him more than he helps you. Use him to get what you need. <button class="linkbtn" data-shopid="${esc(chip.id)}">Find trades for him</button></li>`);
@@ -1492,10 +1532,12 @@ function openPlayer(id) {
 /* ---------------- pickups tab ---------------- */
 // free agents most likely to break out, each tested in your lineup like any pickup
 function breakouts(team) {
-  return memo("bo|" + rosterKey(team) + "|" + fromDay() + "|" + (LIVE ? LIVE.generated : ""), () => {
+  return memo("bo|" + S.hor + "|" + rosterKey(team) + "|" + fromDay() + "|" + (LIVE ? LIVE.generated : ""), () => {
     const roster = rosterOf(team), days = windowDays("ros");
     const base = rangeValue(roster, days);
-    const drops = roster.filter((p) => !onIR(p.id)).map((p) => ({ p, c: base - rangeValue(roster.filter((x) => x !== p), days) })).sort((a, b) => a.c - b.c).slice(0, 4);
+    const kept = horW() / Math.max(0.1, horN()) >= 0.5 ? new Map(keepBase(team).keep) : new Map();
+    for (const id of Object.keys(NO_DROP)) if (team === S.team) kept.set(id, "you");
+    const drops = roster.filter((p) => !onIR(p.id) && !kept.has(p.id)).map((p) => ({ p, c: base - rangeValue(roster.filter((x) => x !== p), days) })).sort((a, b) => a.c - b.c).slice(0, 4);
     const os = openSpot(roster), bases = gainBases(roster, days, os, base);
     // ranked by upside: how much more likely than a typical player projected like him (projection alone already shows the rest)
     const cands = freeAgents().filter((p) => p.bo).map((p) => ({ p, b: boP(p) })).filter((x) => x.b >= 0.2).sort((a, b) => (b.b - b.p.bo[1]) - (a.b - a.p.bo[1])).slice(0, 30);
@@ -1545,7 +1587,7 @@ function renderAdds() {
   el.innerHTML = `
     <div class="lede"><h2>Pickups</h2><p>Free agents (players nobody owns) who'd make <b>${esc(tname(S.team))}</b> better, and who to drop for each. Each one is tested in your real lineup night by night, so games and crowded positions count. There's no weekly limit, but each claim costs $2 ($4 for a goalie or on a Sunday) and each drop $1. Use <b>This week</b> to chase a close matchup.</p></div>
     <div class="controls">
-      <div class="chips" role="group" aria-label="Time frame"><button data-mode="ros" aria-pressed="${mode === "ros"}">Rest of season</button><button data-mode="week" aria-pressed="${mode === "week"}">This week${per ? ` (wk ${per.n})` : ""}</button><button data-mode="bo" aria-pressed="${mode === "bo"}">Breakouts</button><button data-mode="fk" aria-pressed="${mode === "fk"}">Future keepers</button></div>
+      <div class="chips" role="group" aria-label="Time frame"><button data-mode="ros" aria-pressed="${mode === "ros"}">Rest of season</button><button data-mode="week" aria-pressed="${mode === "week"}">This week${per ? ` (wk ${per.n})` : ""}</button><button data-mode="bo" aria-pressed="${mode === "bo"}">Breakouts</button><button data-mode="fk" aria-pressed="${mode === "fk"}">Keepers</button></div>
       <div class="chips" role="group" aria-label="Position">${chips.map(([k, l]) => `<button data-apos="${k}" aria-pressed="${S.addPos === k}">${l}</button>`).join("")}</div>
     </div>
     ${res.os ? `<div class="banner"><b>You have an open roster spot</b>${res.os.who ? ` because ${esc(res.os.who.n)} is on IR` : ""}, so your next pickup doesn't need a drop${res.os.until ? ` until he's back (around ${esc(dLabel(res.os.until, { month: "short", day: "numeric" }))}). After that you'll have to drop someone, and the points below already count that` : ""}.</div>` : ""}
@@ -1576,7 +1618,7 @@ function renderBreakouts(el) {
   el.innerHTML = `
     <div class="lede"><h2>Pickups</h2><p>Free agents with the most <b>breakout</b> upside: players with the best chance to <b>beat their projection by 30% or more</b> and end up worth a roster spot, ranked by how much that chance beats what's typical for a player projected like them. For players 30 and up it's called a big year: it happens about as often, but it rarely lasts. Stash one on your bench when you have a spare spot; if it doesn't happen, drop him.</p></div>
     <div class="controls">
-      <div class="chips" role="group" aria-label="Time frame"><button data-mode="ros" aria-pressed="false">Rest of season</button><button data-mode="week" aria-pressed="false">This week</button><button data-mode="bo" aria-pressed="true">Breakouts</button><button data-mode="fk" aria-pressed="false">Future keepers</button></div>
+      <div class="chips" role="group" aria-label="Time frame"><button data-mode="ros" aria-pressed="false">Rest of season</button><button data-mode="week" aria-pressed="false">This week</button><button data-mode="bo" aria-pressed="true">Breakouts</button><button data-mode="fk" aria-pressed="false">Keepers</button></div>
       <div class="chips" role="group" aria-label="Position">${chips.map(([k, l]) => `<button data-apos="${k}" aria-pressed="${S.addPos === k}">${l}</button>`).join("")}</div>
     </div>
     <div class="banner soft">${LIVE && LIVE.started ? `Chances update with this season's stats ${LIVE.generated ? `(last checked ${agoText(Date.parse(LIVE.generated))})` : ""}: more ice time or a bigger power-play role pushes a player up. In testing, about 20 games in, players at 40% or more broke out ${Math.round(100 * t.ins.g20.flag)}% of the time.` : `Chances come from last season's ice time, games missed, on-ice numbers, age and where the analysts rank him, and move with this season's stats once games start. Nobody is a sure thing yet: in testing, the top 30 each year broke out ${Math.round(100 * t.top30)}% of the time, about double the ${Math.round(100 * t.base_rate)}% for everyone else near waiver level.`}</div>
@@ -1781,7 +1823,8 @@ function addCard(x0, rank, mode, list) {
   if (p.rk) tags.push(`<span class="pill gold">Rookie</span>`);
   if (p.mr && p.orank && p.mr + 8 <= p.orank) tags.push(`<span class="pill good" title="Analysts rank him higher than our stats do">Analysts like him</span>`);
   if (x.up - (x.kup || 0) >= 1.5) tags.push(`<span class="tag" title="Ranked with a small bonus for breakout upside: a quarter of the extra points a breakout usually brings, times his chance">Upside <b>+${Math.round(x.up - (x.kup || 0))}</b></span>`);
-  if ((x.kup || 0) >= 1.5) tags.push(`<span class="tag good" title="Ranked with a bonus for his chance of being keeper-level next season, times what that would add over the weakest keeper he'd replace, weighted by how much next season counts for you (What counts for you, on the Trades tab)">Keeper upside <b>+${Math.round(x.kup)}</b></span>`);
+  if (x.kn) tags.push(`<span class="pill good" title="Next season he'd be one of your 7 keepers if you picked him up today">Keeper now${x.kn.out ? `: beats ${esc(x.kn.out.n.split(" ").slice(-1)[0])}` : ""}</span>`);
+  else if ((x.kup || 0) >= 1.5) tags.push(`<span class="tag good" title="Ranked with a bonus for his chance of being keeper-level next season, times what that would add over the weakest keeper he'd replace, weighted by how much next season counts for you (What counts for you, on the Trades tab)">Keeper upside <b>+${Math.round(x.kup)}</b></span>`);
   { const fp = fkPill(p); if (fp) tags.push(fp); }
   const bp = boP(p); if (bp && bp >= 0.2) tags.push(`<span class="pill gold" title="${esc(BOTITLE(p))}">${boWord(p)} ${Math.round(100 * bp)}%</span>`);
   const tt = trendTag(p); if (tt) tags.push(tt);
@@ -1797,7 +1840,7 @@ function addCard(x0, rank, mode, list) {
     <div class="subrow">${tags.join("")}</div>
     ${dropOptsHTML(x0, o, mode)}
     ${dropCompareHTML(x0, o, mode)}
-    ${fy || (x.kup || 0) >= 3 ? `<ul class="why bwhy">${fy ? `<li class="info">${fy}</li>` : ""}${(x.kup || 0) >= 3 ? `<li class="good">${fkStashText(p, x.gain)}</li>` : ""}</ul>` : ""}
+    ${fy || x.kn || (x.kup || 0) >= 3 ? `<ul class="why bwhy">${fy ? `<li class="info">${fy}</li>` : ""}${x.kn ? `<li class="good">${keepNowText(p, x.kn)}</li>` : (x.kup || 0) >= 3 ? `<li class="good">${fkStashText(p, x.gain)}</li>` : ""}</ul>` : ""}
     ${open ? detailHTML(p) : ""}
   </div>`;
 }
@@ -1807,53 +1850,78 @@ function fkStashText(p, gain) {
   return `<b>${Math.round(100 * c)}% chance he's keeper-level next season</b>${w.length ? ` (${esc(w.slice(0, 3).join(", "))})` : ""}.${f && f.worst ? ` If he gets there he'd beat ${esc(f.worst.q.n)} as your ${FKW[f.worst.s]} keeper.` : ""}${gain < 1 ? ` He ${gain <= -1 ? `costs about ${Math.round(-gain)} points` : "doesn't add much"} this season, so it's a stash for later.` : ""}`;
 }
 
-/* ---------------- future keepers list (2026-11-25) ---------------- */
+/* ---------------- keepers on waivers (2026-11-25, refocused 2026-11-28) ---------------- */
+// Two lists of free agents: ones who'd make your 7 keepers if you picked them up today, and ones who could get there
+// by next season (keeper chance). Bort didn't want trade targets here, just pickups.
 const FKW = { C: "center", W: "winger", D: "defenseman", X: "flex" };
-function fkCard(x, rank) {
-  const p = x.p, open = S.addOpen === p.id, ow = owners()[p.id];
+function kCardHead(p, rank, big, lbl, isNew) {
+  const open = S.addOpen === p.id;
+  return `<button class="row" data-atoggle="${esc(p.id)}" aria-expanded="${open}">
+      <div class="rank">${rank}</div>${face(p)}
+      <div class="who"><div class="nm">${esc(p.n)}${isNew ? ` <span class="pill gold">New</span>` : ""}</div><div class="mt">${posBadge(p)}<span>${esc(p.t)}${p.age ? ` · ${p.age}` : ""}</span></div></div>
+      <div class="bigpts"><div class="p">${big}</div><div class="l">${lbl}</div></div>
+    </button>`;
+}
+function kTags(p) {
   const tags = [];
-  tags.push(ow === S.team ? `<span class="tag good">Yours</span>` : ow ? `<span class="tag">${esc(tname(ow))}</span>` : `<span class="tag good">Free agent</span>`);
-  const f = fkFit(p, S.team);
-  if (ow !== S.team && f && f.worst && f.gain > 5) tags.push(`<span class="tag good" title="If he becomes keeper-level, a typical player like that ends up about ${Math.round(f.vHit)} points above waiver level next season">Would beat ${esc(f.worst.q.n)} (${Math.round(f.worst.v)}) as your ${FKW[f.worst.s]} keeper</span>`);
-  if (ow === S.team) tags.push(`<span class="tag" title="Keep him: he's trending toward a keeper spot">Don't sell low</span>`);
-  if (ow && ow !== S.team) tags.push(`<button class="pill good pbtn" data-shop="${esc(p.id)}">Trade for him →</button>`);
   { const it = injTag(p); if (it) tags.push(it); }
   const tt = trendTag(p); if (tt) tags.push(tt);
+  const ad = pickups(S.team, "ros").list.find((y) => y.p === p);
+  if (ad) tags.push(`<span class="tag ${ad.gain >= 1 ? "good" : ""}" title="What picking him up does over the rest of this season, after the drop">This season <b>${sgn(ad.gain)}</b>${ad.drop && ad.drop !== p ? ` (drop ${esc(ad.drop.n.split(" ").slice(-1)[0])})` : ""}</span>`);
   tags.push(starBtn(p));
+  tags.push(`<button class="pill pbtn" data-khide="${esc(p.id)}" title="Take him off the pickup lists (the clear button at the bottom of the page brings hidden players back)">Not interested</button>`);
+  return tags;
+}
+function kNowCard(x, rank) {
+  const p = x.p, k = x.k, tags = kTags(p);
+  if (k.g2 >= 1) tags.unshift(`<span class="tag good">Season after: <b>+${fmt(k.g2)}</b></span>`);
+  return `<div class="card" data-id="${esc(p.id)}" style="--tc:var(--t${tierOf(valOf(p))})">
+    ${kCardHead(p, rank, "+" + fmt(k.g1), "keeper pts next yr")}
+    <div class="subrow">${tags.join("")}</div>
+    <ul class="why bwhy"><li class="good">${keepNowText(p, k)}</li></ul>
+    ${S.addOpen === p.id ? detailHTML(p) : ""}
+  </div>`;
+}
+function kFutCard(x, rank) {
+  const p = x.p, f = x.f, tags = kTags(p);
+  if (f && f.worst) tags.unshift(f.gain > 5 ? `<span class="tag good" title="If he becomes keeper-level, a typical player like that ends up about ${Math.round(f.vHit)} points above waiver level next season">If he hits: beats ${esc(f.worst.q.n)} (${Math.round(f.worst.v)}) as your ${FKW[f.worst.s]} keeper</span>`
+    : `<span class="tag" title="Even if he gets there, your keepers at his position are better">Blocked by ${esc(f.worst.q.n)} (${Math.round(f.worst.v)})</span>`);
   const why = fkWhy(p).map((t) => `<li class="good">${esc(t[0].toUpperCase() + t.slice(1))}</li>`).join("");
   const seen = S.fkSeen && S.fkSeen[p.id], isNew = seen && fkNew(seen) && x.c >= FKM.flag;
   return `<div class="card" data-id="${esc(p.id)}" style="--tc:var(--t${tierOf(valOf(p))})">
-    <button class="row" data-atoggle="${esc(p.id)}" aria-expanded="${open}">
-      <div class="rank">${rank}</div>${face(p)}
-      <div class="who"><div class="nm">${esc(p.n)}${isNew ? ` <span class="pill gold">New</span>` : ""}</div><div class="mt">${posBadge(p)}<span>${esc(p.t)}${p.age ? ` · ${p.age}` : ""}</span></div></div>
-      <div class="bigpts"><div class="p">${Math.round(100 * x.c)}%</div><div class="l">keeper chance</div></div>
-    </button>
+    ${kCardHead(p, rank, Math.round(100 * x.c) + "%", "keeper chance", isNew)}
     <div class="subrow">${tags.join("")}</div>
     ${why ? `<ul class="why bwhy">${why}</ul>` : ""}
-    ${open ? detailHTML(p) : ""}
+    ${S.addOpen === p.id ? detailHTML(p) : ""}
   </div>`;
 }
 function renderFutureKeepers(el) {
-  const who = S.fkWho || "ALL", own = owners();
-  const all = futureKeepers();
-  S.fkSeen = fkSeen(all);
-  const list = all.filter((x) => (S.addPos === "ALL" || x.p.slot === S.addPos) && (who === "ALL" || (who === "FA" ? !own[x.p.id] : who === "MINE" ? own[x.p.id] === S.team : own[x.p.id] && own[x.p.id] !== S.team))).slice(0, 40);
-  const chips = [["ALL", "All"], ["C", "C"], ["W", "W"], ["D", "D"]], whos = [["ALL", "Everyone"], ["FA", "Free agents"], ["OTHER", "Other teams"], ["MINE", "Yours"]];
-  const t = FKM.test, nFlag = all.filter((x) => x.c >= FKM.flag).length;
+  const own = owners(), pos = (p) => S.addPos === "ALL" || elig(p).includes(S.addPos);
+  const all = futureKeepers(); S.fkSeen = fkSeen(all);
+  const now = keepNowList(S.team).filter((x) => pos(x.p)).slice(0, 12), nowIds = new Set(now.map((x) => x.p.id));
+  // closest misses when nobody beats your keepers: next season's value vs the weakest keeper he could replace
+  const close = now.length ? [] : freeAgents().filter((p) => !p.unknown && p.slot !== "G" && pos(p)).map((p) => ({ p, v: nextVal(p) })).sort((a, b) => b.v - a.v).slice(0, 3);
+  const fut = all.filter((x) => !own[x.p.id] && !nowIds.has(x.p.id) && !kHidden(x.p) && x.c >= 0.12 && pos(x.p)).map((x) => ({ ...x, f: fkFit(x.p, S.team) }))
+    .sort((a, b) => (b.f ? b.f.up : 0) - (a.f ? a.f.up : 0) || b.c - a.c).slice(0, 25);
+  const kb = keepBase(S.team), kl = [...kb.keep.entries()].map(([id, sl]) => { const q = player(id); return `${esc(q.n.split(" ").slice(-1)[0])} ${sl === "X" ? "(flex)" : ""} ${fmt(sl === "X" ? Math.max(...elig(q).map((z) => nextAt(q, z, 1))) : nextAt(q, sl, 1))}`.replace("  ", " "); });
+  const chips = [["ALL", "All"], ["C", "C"], ["W", "W"], ["D", "D"]];
+  const t = FKM.test;
   el.innerHTML = `
-    <div class="lede"><h2>Pickups</h2><p><b>Future keepers:</b> skaters who aren't keeper-level yet, ranked by the chance they're among the league's <b>top 80 skaters next season</b> (about where teams draw the line with 7 keepers each). It leans on what shows up early: scoring above his projection, a bigger power-play or overall role, age, being new to the NHL, where he was drafted, and playing every night. Free agents are stash candidates, other teams' players are trade targets before their managers notice, and yours are the ones not to sell low.</p></div>
+    <div class="lede"><h2>Pickups</h2><p><b>Keepers on waivers.</b> Free agents worth one of your 7 keeper spots: first the ones who'd make your keepers <b>if you picked them up today</b>, then the ones who <b>could get there by next season</b>, ranked by their chance times what they'd add over the keeper they'd replace.</p></div>
     <div class="controls">
-      <div class="chips" role="group" aria-label="Time frame"><button data-mode="ros" aria-pressed="false">Rest of season</button><button data-mode="week" aria-pressed="false">This week</button><button data-mode="bo" aria-pressed="false">Breakouts</button><button data-mode="fk" aria-pressed="true">Future keepers</button></div>
-      <div class="chips" role="group" aria-label="Whose">${whos.map(([k, l]) => `<button data-fkwho="${k}" aria-pressed="${who === k}">${l}</button>`).join("")}</div>
+      <div class="chips" role="group" aria-label="Time frame"><button data-mode="ros" aria-pressed="false">Rest of season</button><button data-mode="week" aria-pressed="false">This week</button><button data-mode="bo" aria-pressed="false">Breakouts</button><button data-mode="fk" aria-pressed="true">Keepers</button></div>
       <div class="chips" role="group" aria-label="Position">${chips.map(([k, l]) => `<button data-apos="${k}" aria-pressed="${S.addPos === k}">${l}</button>`).join("")}</div>
     </div>
-    <div class="banner soft">Tested on nine past seasons: about 10 games in, players at ${Math.round(100 * FKM.flag)}% or more became keeper-level next season <b>${Math.round(100 * t.g10.hit)}%</b> of the time (about ${t.g10.flagN} a season), around 7 times the usual rate for players who weren't keeper-level before. About a third hit, so treat these as stashes and early trade targets, not sure things. ${nFlag} player${nFlag === 1 ? " is" : "s are"} at ${Math.round(100 * FKM.flag)}% or more right now${LIVE && LIVE.generated ? ` (updated ${agoText(Date.parse(LIVE.generated))})` : ""}. Goalies aren't in this list: their value is mostly about who starts.</div>
-    <div class="list" id="addList">${list.map((x, i) => fkCard(x, i + 1)).join("") || `<div class="empty">Nobody here right now.</div>`}</div>`;
+    <div class="banner soft"><b>Your keepers today</b> (next season's points above waiver level): ${kl.join(", ")}.</div>
+    <h3 class="sectitle">Keep now</h3>
+    <div class="list" id="addList">${now.map((x, i) => kNowCard(x, i + 1)).join("") || `<div class="empty">No free agent beats your keepers right now.${close.length ? ` Closest: ${close.map((c) => `${esc(c.p.n)} (${fmt(c.v)})`).join(", ")}.` : ""}</div>`}
+    <h3 class="sectitle">Could become keepers</h3>
+    <div class="banner soft">The chance he's among the league's top 80 skaters next season, from what he's shown so far: scoring above his projection, a bigger power-play or overall role, age, being new to the NHL, draft slot and playing every night. In testing on nine past seasons, players at ${Math.round(100 * FKM.flag)}% or more this early made it about ${Math.round(100 * t.g10.hit)}% of the time, so treat them as stashes, not sure things.${LIVE && LIVE.generated ? ` Updated ${agoText(Date.parse(LIVE.generated))}.` : ""}</div>
+    ${fut.map((x, i) => kFutCard(x, i + 1)).join("") || `<div class="empty">Nobody on waivers stands out right now.</div>`}</div>`;
   el.querySelectorAll("[data-mode]").forEach((b) => (b.onclick = () => { S.addMode = b.dataset.mode; LS.set("zb-addmode", S.addMode); S.addShow = 25; renderAdds(); }));
   el.querySelectorAll("[data-apos]").forEach((b) => (b.onclick = () => { S.addPos = b.dataset.apos === "G" ? "ALL" : b.dataset.apos; renderAdds(); }));
-  el.querySelectorAll("[data-fkwho]").forEach((b) => (b.onclick = () => { S.fkWho = b.dataset.fkwho; LS.set("zb-fkwho", S.fkWho); renderAdds(); }));
   $("#addList").onclick = (e) => {
-    const sh = e.target.closest("[data-shop]"); if (sh) { shopPlayer(sh.dataset.shop); return; }
+    const h = e.target.closest("[data-khide]"); if (h) { S.kHide[h.dataset.khide] = 1; LS.set("zb-khide", S.kHide); clearCaches(); renderAdds(); return; }
     const b = e.target.closest("[data-atoggle],[data-star]"); if (!b) return;
     if (b.dataset.star) { toggleStar(b.dataset.star); renderAdds(); return; }
     S.addOpen = S.addOpen === b.dataset.atoggle ? null : b.dataset.atoggle; renderAdds();
@@ -2807,7 +2875,7 @@ function renderHow() {
     <li><b>Age:</b> unlike baseball, veterans do this about as often as young players (${Math.round(100 * META.breakout.test.age.rate_old)}% of players 30 and up vs ${Math.round(100 * META.breakout.test.age.rate_young)}% of younger ones in that range), because a hockey season swings a lot with linemates, assists, plus/minus and games played. What differs is what it means. Younger players usually got there with a bigger job (${Math.round(100 * META.breakout.test.age.role_young)}% gained 1.5+ minutes a night or more power-play time, vs ${Math.round(100 * META.breakout.test.age.role_old)}% of veterans), and veterans kept less of it the next season (${Math.round(100 * META.breakout.test.age.keep_old)}% vs ${Math.round(100 * META.breakout.test.age.keep_young)}%). So for players 30 and up the site calls it a <b>big year</b>: worth a pickup, not a keeper price.</li>
     <li><b>Once games start</b>, a refresh job pulls this season's stats from the NHL several times a day and moves every projection. How fast depends on the stat, tested on five past seasons: faceoffs and hits settle within a couple of weeks; goals barely count early because hot shooting streaks don't last. More ice time or a bigger power-play role adds on top. Breakout chances move with it: in testing, about 10 games in, players the update put at 40% or more broke out ${Math.round(100 * META.breakout.test.ins.g10.flag)}% of the time (${Math.round(100 * META.breakout.test.ins.g20.flag)}% by 20 games), while simply chasing a hot start (scoring 30% above his projection) worked ${Math.round(100 * META.breakout.test.ins.g10.hot)}% of the time (${Math.round(100 * META.breakout.test.ins.g20.hot)}% by 20 games).</li>
     <li><b>Pickups</b> give a small bonus for breakout upside (a quarter of the extra points a breakout usually brings, since you can drop him if it doesn't happen), so between two similar free agents the one with more upside ranks first.</li>
-    <li><b>Future keepers</b> (Pickups → Future keepers, and a gold "Future keeper" tag anywhere in the site): the chance a skater who isn't keeper-level yet will be among the league's top 80 skaters next season, about where teams draw the line with 7 keepers each. Fit on nine past seasons on players who were below that line before the season and the season before, checked at about 10 and 22 games. Next season's projection moves too slowly early on, so it looks at more: scoring above his projection (it counts more for players new to the NHL), more power-play and overall ice time, age (under 24 helps), draft position, playing every night, and position (centers do it more often). About 10 games in, players at ${Math.round(100 * FKM.flag)}% or more made it ${Math.round(100 * FKM.test.g10.hit)}% of the time, around 7 times the usual rate, and its top 20 each season caught ${Math.round(100 * FKM.test.g10.top20)}% of the players who did, vs ${Math.round(100 * FKM.test.g10.top20old)}% for next season's projection after this season's update. Pickups add a <b>keeper upside</b> bonus: his chance times what he'd add over the weakest keeper he'd replace, weighted by how much next season counts for you, so with "Build for later" a likely future keeper can outrank a pickup who only helps this season. Goalies aren't covered: their value is mostly about who starts.</li>
+    <li><b>Keepers on waivers</b> (Pickups → Keepers): free agents worth one of your 7 keeper spots. <b>Keep now</b> lists the ones who'd make your keepers if you picked them up today (next season's keeper total with him minus without him, and who he'd replace). <b>Could become keepers</b> lists the ones with a real chance of getting there by next season: the chance a skater who isn't keeper-level yet will be among the league's top 80 skaters next season, about where teams draw the line with 7 keepers each. That chance was fit on nine past seasons on players who were below the line before the season and the season before, checked at about 10 and 22 games. Next season's projection moves too slowly early on, so it looks at more: scoring above his projection (it counts more for players new to the NHL), more power-play and overall ice time, age (under 24 helps), draft position, playing every night, and position (centers do it more often). About 10 games in, players at ${Math.round(100 * FKM.flag)}% or more made it ${Math.round(100 * FKM.test.g10.hit)}% of the time, around 7 times the usual rate, and its top 20 each season caught ${Math.round(100 * FKM.test.g10.top20)}% of the players who did, vs ${Math.round(100 * FKM.test.g10.top20old)}% for next season's projection after this season's update. That list is ranked by the chance times what he'd add over the keeper he'd replace, so a winger who'd beat your weakest keeper ranks above a center stuck behind better ones. Pickups add a <b>keeper bonus</b> too: the sure gain for a keeper-now player, or the chance times the gain for a future one, weighted by how much next season counts for you, so with "Build for later" these can outrank a pickup who only helps this season. A gold "Future keeper" tag marks players at 25% or more anywhere in the site. "Not interested" takes a player off the pickup lists. Unless only this season counts for you, pickups never suggest dropping one of your 7 keepers. Goalies aren't covered: their value is mostly about who starts.</li>
     <li><b>Who's getting the net:</b> each goalie's share of starts begins at the preseason guess and moves toward who has actually been starting, with recent games counting most (each game further back counts about 9% less, so the last two or three weeks matter most). A goalie who hasn't played at all loses share too. Tested on 11 past seasons, this beat a plain season-to-date update at 7 of 8 checkpoints. It still moves more slowly than a hot streak looks on purpose: backups who had started 4 of their team's last 5 around this point went on to make about half the starts the rest of the way, not all of them.</li>
     <li><b>Goalies in your lineup:</b> a skater with a game plays, but a goalie only scores when he starts, and you can see who's starting before your lineup locks (a minute before each game). So the site doesn't just hand your 2 goalie spots to your 2 best goalies. Each night, every goalie of yours with a game has a chance to start (his share of his team's starts), and you play whichever ones do, up to 2. A 3rd or 4th goalie counts nearly every time he starts, because it's rare that 3 of yours start on the same night. Before Nov 12 the site gave the spots to the 2 best goalies every night, so extra goalies looked like free drops.</li>
     <li><b>Hurt goalies and crowded nets:</b> one goalie starts each game, so a team's healthy goalies can't add up to more than about 97% of its starts. When a goalie is out, the healthy ones split what's left after whoever else is starting (the refresh job records every team's starting goalie, game by game, so a call-up who's getting the net counts). When everyone is healthy and their shares add up to more than that, usually because a goalie just came back and his stand-ins piled up starts, all of them are scaled down to fit. Call-ups who are starting but aren't in this site's player list show up at the top of Pickups if they're free agents.</li>
@@ -2876,7 +2944,7 @@ function renderHow() {
     <li><b>Pickups</b> test every good free agent in your real lineup against your easiest drops, over the rest of the season or just this week. "Easiest to drop" means the player whose removal costs your lineup the fewest points.</li>
     <li><b>Trades</b> are judged two ways at once. <i>This season:</i> the rest of the season is replayed night by night for both rosters, with a team that ends up a player short picking up its best free agent and a team with one too many dropping its least useful player. <i>Next season:</i> the 7 keepers each team would carry (1 C, 2 W, 2 D, 1 G, 1 more skater) using next season's projection with the age effect, plus the 2027 picks it holds, each valued at where it's likely to land. "What counts for you" sets how much next season weighs (half, by default). Every team is first given the free-agent pickups it could make anyway, so a trade only gets credit for what waivers can't give. The <b>deal desk</b> tries single players, pairs, picks, and player-plus-pick packages from every team. The <b>name-value check</b> is one way: the other team must get at least 80% of what it gives by the experts' view (stars worth more than two lesser players, value to the power 1.5), so nothing suggested asks them to overpay; you're told when you'd be selling below market. <b>To even it</b> suggests the one extra player or pick that brings both sides' gains closest together. <b>Ways to make it happen</b> (under any deal you set up) tries adding one or two of your non-keepers or a late pick, swapping a piece, or asking for more, and picks an opener, a step up if they want more, free sweeteners, and the most you should give. "How it looks to them" blends the experts' preseason value with this season's points per game (up to half weight after 10 games), because most managers judge by both: a hot start makes your player look bigger, a cold start makes theirs look smaller.</li>
     <li><b>Where you stand</b> ranks each position by the points your starters there are projected to score the rest of the season.</li>
-    <li><b>Rosters update from Fantrax</b> every few minutes while the page is open, so pickups and drops anywhere in the league show up on their own.</li>
+    <li><b>Rosters, standings and draft picks come from Fantrax.</b> Fantrax's open data feed started requiring an API key in December 2026, so they're now read from the league's public Fantrax pages by the refresh job, about every hour from late morning to evening (Eastern) and every three hours overnight. A pickup or drop shows up after the next refresh; the time next to "Rosters from Fantrax" at the top says how fresh they are.</li>
     <li><b>Injuries.</b> When one of your players gets hurt, he's left out of your lineups until his expected return and the to-do list tells you what to do (move him to IR, who to pick up). A player on IR opens a roster spot: pickups then need no drop until he's back, and the points shown count the drop you'll have to make when he returns. The site never changes anything in Fantrax; you make the moves there.</li>
   </ul>
 
@@ -2955,29 +3023,48 @@ async function fx(ep, qs) {
   return r.json();
 }
 let syncing = false;
+// Fantrax's external API (fxea) started answering "This API requires an API key" in December 2026. Rosters, picks and
+// standings now also come from the refresh job (live.json "fx", read from Fantrax's public league pages, about hourly
+// in the daytime). The site still tries fxea first in case it opens up again; once it says a key is needed it stops
+// asking for the rest of the visit and uses the refresh copy.
+let FX_LOCKED = false;
+function applyFx(rr, dp, st, at, src) {
+  const own = {}, status = {};
+  for (const [tid, t] of Object.entries(rr.rosters)) {
+    for (const it of t.rosterItems || []) { own[it.id] = tid; status[it.id] = it.status; }
+    if (t.teamName && TEAMS[tid] && TEAMS[tid].name !== t.teamName) TEAMS[tid].name = t.teamName;   // managers rename teams
+  }
+  if (dp && Array.isArray(dp.futureDraftPicks) && dp.futureDraftPicks.length) {
+    const yr = Math.min(...dp.futureDraftPicks.map((x) => x.year));
+    const nx = dp.futureDraftPicks.filter((x) => x.year === yr).map((x) => ({ k: x.year + ":" + x.originalOwnerTeamId + ":" + x.round, y: x.year, r: x.round, orig: x.originalOwnerTeamId, own: x.currentOwnerTeamId }))
+      .sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : 0));
+    if (JSON.stringify(nx) !== JSON.stringify(PICKS)) { PICKS = nx; clearCaches(); }
+  }
+  if (Array.isArray(st) && st.length) { const pf = {}; st.forEach((x) => { if (x.teamId) pf[x.teamId] = x.totalPointsFor || 0; }); if (JSON.stringify(pf) !== PTS_SIG) { PTS_FOR = pf; PTS_SIG = JSON.stringify(pf); clearCaches(); } }
+  if (JSON.stringify(own) !== JSON.stringify(S.live.owners || {}) || JSON.stringify(status) !== JSON.stringify(S.live.status || {})) clearCaches();
+  S.live.owners = own; S.live.status = status;
+  S.live.at = at; S.live.src = src; S.live.err = null; S.live.fails = 0;
+  if (Object.keys(own).some((id) => !PL.has(id)) && !EXTRA) {
+    if (LIVE && LIVE.fx && LIVE.fx.players) { EXTRA = LIVE.fx.players; S.lastSig = ""; } else loadExtra();
+  }
+}
+function applyFxCopy() {
+  const f = LIVE && LIVE.fx;
+  if (!f || !f.rosters || !Object.keys(f.rosters).length) return false;
+  applyFx({ rosters: f.rosters }, f.picks, f.standings, Date.parse(f.at) || Date.now(), "refresh");
+  return true;
+}
 async function sync() {
   if (syncing) return;
   syncing = true;
   try {
+    if (FX_LOCKED) throw new Error("key");
     const [rr, dp, st] = await Promise.all([fx("getTeamRosters"), fx("getDraftPicks").catch(() => null), fx("getStandings").catch(() => null)]);
+    if (rr && rr.error && /API key/i.test(rr.error.message || "")) { FX_LOCKED = true; throw new Error("key"); }
     if (!rr || !rr.rosters) throw new Error("no rosters");
-    const own = {}, status = {};
-    for (const [tid, t] of Object.entries(rr.rosters)) {
-      for (const it of t.rosterItems || []) { own[it.id] = tid; status[it.id] = it.status; }
-      if (t.teamName && TEAMS[tid] && TEAMS[tid].name !== t.teamName) TEAMS[tid].name = t.teamName;   // managers rename teams
-    }
-    if (dp && Array.isArray(dp.futureDraftPicks)) {
-      const yr = Math.min(...dp.futureDraftPicks.map((x) => x.year));
-      const nx = dp.futureDraftPicks.filter((x) => x.year === yr).map((x) => ({ k: x.year + ":" + x.originalOwnerTeamId + ":" + x.round, y: x.year, r: x.round, orig: x.originalOwnerTeamId, own: x.currentOwnerTeamId }));
-      if (JSON.stringify(nx) !== JSON.stringify(PICKS)) { PICKS = nx; clearCaches(); }
-    }
-    if (Array.isArray(st)) { const pf = {}; st.forEach((x) => { if (x.teamId) pf[x.teamId] = x.totalPointsFor || 0; }); if (JSON.stringify(pf) !== PTS_SIG) { PTS_FOR = pf; PTS_SIG = JSON.stringify(pf); clearCaches(); } }
-    if (JSON.stringify(status) !== JSON.stringify(S.live.status || {})) clearCaches();
-    S.live.owners = own; S.live.status = status;
-    S.live.at = Date.now(); S.live.err = null; S.live.fails = 0;
-    if (Object.keys(own).some((id) => !PL.has(id)) && !EXTRA) loadExtra();
+    applyFx(rr, dp && dp.futureDraftPicks ? dp : null, Array.isArray(st) ? st : null, Date.now(), "fantrax");
   } catch (e) {
-    S.live.err = String(e.message || e); S.live.fails++;
+    if (!applyFxCopy()) { S.live.err = String(e.message || e); S.live.fails++; }
   } finally {
     syncing = false;
   }
@@ -2991,7 +3078,7 @@ async function loadLive() {
       if (!r.ok) continue;
       const d = await r.json();
       if (!d || !d.players) continue;
-      if (!LIVE || d.generated !== LIVE.generated) { LIVE = d; applyTeams(); applyInjuries(); clearCaches(); S.lastSig = ""; afterSync(); }
+      if (!LIVE || d.generated !== LIVE.generated) { LIVE = d; applyTeams(); applyInjuries(); if (S.live.src !== "fantrax") applyFxCopy(); clearCaches(); S.lastSig = ""; afterSync(); }
       return;
     } catch (e) { /* try the next copy */ }
   }
@@ -3044,11 +3131,11 @@ function init() {
   sel.onchange = () => { S.team = sel.value; LS.set("zb-team", S.team); S.lastSig = ""; S.addOpen = null; clearCaches(); renderAll(); };
   document.querySelectorAll("nav.tabs button").forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
   $("#subline").textContent = `${META.season} · projections ${new Date(META.built).toLocaleDateString([], { month: "short", day: "numeric" })} · news ${dLabel(META.newsAsOf, { month: "short", day: "numeric" })}`;
-  $("#foot").innerHTML = `Stats and schedule from the NHL. League and rosters from Fantrax (read-only). Injury statuses from ESPN's NHL injury report. Analyst rankings from ${META.experts.n} public sources, blended; no lists are reproduced here. Not affiliated with the NHL or Fantrax. <button class="btn" id="resetBtn" style="margin-left:6px;padding:4px 10px;font-size:12.5px">Clear my stars and goalie starts</button>`;
+  $("#foot").innerHTML = `Stats and schedule from the NHL. League and rosters from Fantrax (read-only). Injury statuses from ESPN's NHL injury report. Analyst rankings from ${META.experts.n} public sources, blended; no lists are reproduced here. Not affiliated with the NHL or Fantrax. <button class="btn" id="resetBtn" style="margin-left:6px;padding:4px 10px;font-size:12.5px">Clear my stars, goalie starts and hidden players</button>`;
   $("#resetBtn").onclick = () => {
     if (!confirmReset()) return;
-    S.stars = {}; S.gsOv = { ...GS_CALLS }; LS.set("zb-stars", {}); LS.set("zb-gs", {});
-    buildGoalieBoost(); clearCaches(); S.lastSig = ""; renderAll(); toast("Cleared stars and goalie starts");
+    S.stars = {}; S.gsOv = { ...GS_CALLS }; S.kHide = {}; LS.set("zb-stars", {}); LS.set("zb-gs", {}); LS.set("zb-khide", {});
+    buildGoalieBoost(); clearCaches(); S.lastSig = ""; renderAll(); toast("Cleared stars, goalie starts and hidden players");
   };
   boardShell();
   const hash = location.hash.replace("#", "");
