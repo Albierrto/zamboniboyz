@@ -80,7 +80,8 @@ def stats(path, exp, sort, key, flags="isAggregate=true&isGame=false"):
     players were updated and the rest fell back to their preseason numbers (John Tavares, with no live data, became
     the top free agent). So it pages through in a fixed order and refuses to go on with a partial report."""
     rows, seen, start, total = [], set(), 0, None
-    srt = urllib.parse.quote(json.dumps([{"property": k, "direction": "ASC"} for k in sort]))
+    # compact JSON: since 2026-12-17 a sort with spaces is "Unsupported request (SORT)"
+    srt = urllib.parse.quote(json.dumps([{"property": k, "direction": "ASC"} for k in sort], separators=(",", ":")))
     while True:
         d = get(f"https://api.nhle.com/stats/rest/en/{path}?{flags}&sort={srt}&limit=100&start={start}"
                 f"&cayenneExp={urllib.parse.quote(exp)}")
@@ -99,18 +100,37 @@ def stats(path, exp, sort, key, flags="isAggregate=true&isGame=false"):
     return rows
 
 
+# Since 2026-12-17 the NHL stats API answers only the exact query shapes the NHL.com stats pages send, and every other
+# shape is a 400 ("Unsupported request (SEASON)", then CANONICAL_ORDER, SORT, GAME_DATE, MISSING_RANGE,
+# SEASON_AND_DATE): every refresh failed for three days. A season is "gameTypeId=2 and seasonId<=X and seasonId>=X";
+# a date range is 'gameDate<="YYYY-MM-DD 23:59:59" and gameDate>="YYYY-MM-DD" and gameTypeId=2' with isGame=true, and
+# the two can't be combined. Season start for a date range that only has an end: preseason is gameTypeId 1, so
+# September 1 is safely before the first regular-season game.
+SEASON_START = f"{SEASON[:4]}-09-01"
+
+
+def season_exp(season=None):
+    s = season or SEASON
+    return f"gameTypeId=2 and seasonId<={s} and seasonId>={s}"
+
+
+def dates_exp(d0=None, d1=None):
+    return f'gameDate<="{d1 or dt.date.today().isoformat()} 23:59:59" and gameDate>="{d0 or SEASON_START}" and gameTypeId=2'
+
+
 def nhl(kind, report, d0=None, d1=None):
-    exp = f"seasonId={SEASON} and gameTypeId=2"
-    if d0: exp += f' and gameDate>="{d0}"'
-    if d1: exp += f' and gameDate<="{d1}"'
-    return {r["playerId"]: r for r in stats(f"{kind}/{report}", exp, ["playerId"], lambda r: r["playerId"])}
+    if d0 or d1:
+        exp, flags = dates_exp(d0, d1), "isAggregate=true&isGame=true"
+    else:
+        exp, flags = season_exp(), "isAggregate=true&isGame=false"
+    return {r["playerId"]: r for r in stats(f"{kind}/{report}", exp, ["playerId"], lambda r: r["playerId"], flags)}
 
 
 def goalie_log(today, thru=None):
     """Every team's starting goalie, game by game, this season so far, including call-ups who aren't on the board.
     Returns ({team: [[date, nhlId], ...]} in game order, {nhlId: name})."""
     hi = thru or (today - dt.timedelta(days=1)).isoformat()
-    exp = f'seasonId={SEASON} and gameTypeId=2 and gameDate<="{hi}"'
+    exp = dates_exp(None, hi)
     rows = stats("goalie/summary", exp, ["gameId", "playerId"], lambda r: (r["gameId"], r["playerId"]),
                  "isAggregate=false&isGame=true")
     by, names = {}, {}
@@ -153,7 +173,7 @@ def current_teams():
     prev = f"{int(SEASON[:4]) - 1}{SEASON[:4]}"
     for season in (prev, SEASON):
         for kind in ("skater", "goalie"):
-            rows = stats(f"{kind}/bios", f"seasonId={season} and gameTypeId=2", ["playerId"], lambda r: r["playerId"],
+            rows = stats(f"{kind}/bios", season_exp(season), ["playerId"], lambda r: r["playerId"],
                          "isAggregate=false&isGame=false")
             for r in rows:
                 if r.get("currentTeamAbbrev"):
